@@ -47,7 +47,7 @@ fn current_tid() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::thread::current().id().hash(&mut hasher);
-    hasher.finish()
+    (hasher.finish() & 0x7FFF_FFFF).max(1)
 }
 
 struct PerfRecorder {
@@ -56,6 +56,7 @@ struct PerfRecorder {
     start: Instant,
     spans: Mutex<Vec<PerfSpan>>,
     flushed_idx: Mutex<usize>,
+    last_raw_os: Mutex<crate::os::OsMetrics>,
 }
 
 static RECORDER: OnceLock<PerfRecorder> = OnceLock::new();
@@ -83,6 +84,7 @@ pub fn init(role: &'static str) {
                 ts: unix_now_secs(),
             }]),
             flushed_idx: Mutex::new(0),
+            last_raw_os: Mutex::new(os),
         }
     });
 }
@@ -90,12 +92,14 @@ pub fn init(role: &'static str) {
 fn recorder() -> &'static PerfRecorder {
     RECORDER.get_or_init(|| {
         let sid = format!("unknown-{}-{}", unix_now_ms(), std::process::id());
+        let os = sample_os_metrics();
         PerfRecorder {
             role: "unknown",
             session_id: sid,
             start: Instant::now(),
             spans: Mutex::new(Vec::new()),
             flushed_idx: Mutex::new(0),
+            last_raw_os: Mutex::new(os),
         }
     })
 }
@@ -138,6 +142,15 @@ pub fn mark(span_name: &str, detail: impl Into<String>) {
 pub fn record_raw_span(span_name: &str, t_ms: f64, dur_ms: f64, detail: impl Into<String>) {
     let rec = recorder();
     let os = sample_os_metrics();
+    let (rss_delta_mb, cpu_ms, cycles) = if let Ok(mut prev) = rec.last_raw_os.lock() {
+        let rd = round2(os.rss_mb - prev.rss_mb);
+        let cm = round2((os.total_cpu_ms() - prev.total_cpu_ms()).max(0.0));
+        let cy = os.cycles.saturating_sub(prev.cycles);
+        *prev = os;
+        (rd, cm, cy)
+    } else {
+        (0.0, 0.0, 0)
+    };
     let row = PerfSpan {
         session_id: rec.session_id.clone(),
         role: rec.role.to_string(),
@@ -145,9 +158,9 @@ pub fn record_raw_span(span_name: &str, t_ms: f64, dur_ms: f64, detail: impl Int
         t_ms: round2(t_ms),
         dur_ms: round2(dur_ms),
         rss_mb: os.rss_mb,
-        rss_delta_mb: 0.0,
-        cpu_ms: round2(os.total_cpu_ms()),
-        cycles: os.cycles,
+        rss_delta_mb,
+        cpu_ms,
+        cycles,
         tid: current_tid(),
         detail: detail.into(),
         ts: unix_now_secs(),

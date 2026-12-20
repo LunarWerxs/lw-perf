@@ -116,14 +116,23 @@ pub fn score_audits(audits: &[Value]) -> (u32, &'static str) {
 }
 
 pub fn latest_session_rows(rows: &[PerfSpan], role: &str) -> (Option<String>, Vec<PerfSpan>) {
-    let mut latest_sid: Option<(i64, String)> = None;
+    let mut sessions: BTreeMap<String, (i64, usize)> = BTreeMap::new();
     for r in rows.iter().filter(|r| r.role == role) {
-        match &latest_sid {
-            Some((ts, _)) if *ts >= r.ts => {}
-            _ => latest_sid = Some((r.ts, r.session_id.clone())),
-        }
+        let entry = sessions.entry(r.session_id.clone()).or_insert((r.ts, 0));
+        entry.0 = entry.0.max(r.ts);
+        entry.1 += 1;
     }
-    let Some((_, sid)) = latest_sid else {
+    if sessions.is_empty() {
+        return (None, Vec::new());
+    }
+    let has_multi = sessions.values().any(|&(_, count)| count > 1);
+    let best = sessions
+        .into_iter()
+        .filter(|(_, (_, count))| !has_multi || *count > 1)
+        .max_by(|(sid_a, (ts_a, _)), (sid_b, (ts_b, _))| {
+            ts_a.cmp(ts_b).then_with(|| sid_a.cmp(sid_b))
+        });
+    let Some((sid, _)) = best else {
         return (None, Vec::new());
     };
     let mut out: Vec<PerfSpan> = rows.iter().filter(|r| r.session_id == sid).cloned().collect();
@@ -178,6 +187,7 @@ pub fn detect_regressions(all_rows: &[PerfSpan], role: &str) -> Vec<RegressionAl
         if base_durs.is_empty() {
             continue;
         }
+        let has_nonzero_rss_baseline = base_rss_deltas.iter().any(|&v| v != 0.0);
         let base_med_ms = round2(median(base_durs));
         let base_med_rss = round2(median(base_rss_deltas));
         let pct_slower = if base_med_ms > 0.0 {
@@ -187,7 +197,9 @@ pub fn detect_regressions(all_rows: &[PerfSpan], role: &str) -> Vec<RegressionAl
         };
 
         let slower = cur.dur_ms >= 20.0 && base_med_ms > 0.0 && cur.dur_ms > base_med_ms * 1.25;
-        let heavier = cur.rss_delta_mb >= 25.0 && cur.rss_delta_mb > base_med_rss + 25.0;
+        let heavier = has_nonzero_rss_baseline
+            && cur.rss_delta_mb >= 25.0
+            && cur.rss_delta_mb > base_med_rss + 25.0;
 
         if slower || heavier {
             let reason = match (slower, heavier) {

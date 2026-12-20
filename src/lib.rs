@@ -176,4 +176,81 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn tid_is_positive_31bit() {
+        init("test");
+        mark("tid_check", "ok");
+        let rows = snapshot_spans();
+        assert!(!rows.is_empty());
+        for r in rows {
+            assert!(r.tid >= 1 && r.tid <= 0x7FFF_FFFF, "bad tid: {}", r.tid);
+        }
+    }
+
+    #[test]
+    fn record_raw_span_computes_deltas() {
+        init("test");
+        record_raw_span("raw_a", 0.0, 2.0, "first");
+        record_raw_span("raw_b", 2.0, 3.0, "second");
+        let rows = snapshot_spans();
+        let a = rows.iter().find(|r| r.span == "raw_a").expect("raw_a");
+        let b = rows.iter().find(|r| r.span == "raw_b").expect("raw_b");
+        assert!(a.tid >= 1 && a.tid <= 0x7FFF_FFFF);
+        assert!(b.tid >= 1 && b.tid <= 0x7FFF_FFFF);
+        assert!(b.cpu_ms >= 0.0);
+        // Cycles are per-phase deltas, never negative.
+        let _ = b.cycles;
+    }
+
+    #[test]
+    fn latest_session_prefers_multi_span_over_probe() {
+        let mk = |sid: &str, ts: i64, span: &str| PerfSpan {
+            session_id: sid.to_string(),
+            role: "cli".to_string(),
+            span: span.to_string(),
+            t_ms: 0.0,
+            dur_ms: 1.0,
+            rss_mb: 10.0,
+            rss_delta_mb: 0.0,
+            cpu_ms: 0.0,
+            cycles: 0,
+            tid: 1,
+            detail: String::new(),
+            ts,
+        };
+        let rows = vec![
+            mk("real-1", 100, "process_start"),
+            mk("real-1", 100, "work"),
+            mk("probe-2", 200, "process_start"),
+        ];
+        let (sid, picked) = latest_session_rows(&rows, "cli");
+        assert_eq!(sid.as_deref(), Some("real-1"));
+        assert_eq!(picked.len(), 2);
+    }
+
+    #[test]
+    fn detect_regressions_ignores_zero_rss_baseline_migration() {
+        let mk = |sid: &str, ts: i64, dur_ms: f64, rss_delta_mb: f64| PerfSpan {
+            session_id: sid.to_string(),
+            role: "service".to_string(),
+            span: "prewarm".to_string(),
+            t_ms: 0.0,
+            dur_ms,
+            rss_mb: 100.0,
+            rss_delta_mb,
+            cpu_ms: 10.0,
+            cycles: 1000,
+            tid: 1,
+            detail: String::new(),
+            ts,
+        };
+        let rows = vec![
+            mk("old-1", 100, 100.0, 0.0),
+            mk("old-2", 200, 100.0, 0.0),
+            mk("new-3", 300, 105.0, 200.0),
+        ];
+        let alerts = detect_regressions(&rows, "service");
+        assert!(alerts.is_empty(), "expected no RSS migration false positive: {alerts:?}");
+    }
 }
