@@ -1,0 +1,18 @@
+[package]
+name = "lw-perf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Lightweight Lighthouse-style startup & runtime span profiler for Rust apps with Perfetto export, regression detection, optional SQLite storage, and optional Tracy hook."
+repository = "https://github.com/LunarWerxs/lw-perf"
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+tracy = ["dep:tracy-client"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+tracy-client = { version = "0.18", optional = true }
