@@ -74,6 +74,9 @@ pub fn sample_os_metrics() -> OsMetrics {
 
     let mut out = OsMetrics::default();
     const MB: f64 = 1024.0 * 1024.0;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the calling process;
+    // `pmc.cb` is set to `size_of::<ProcessMemoryCountersEx>()`, and all out-pointers
+    // reference valid, aligned stack locals.
     unsafe {
         let h = GetCurrentProcess();
         let mut pmc = core::mem::zeroed::<ProcessMemoryCountersEx>();

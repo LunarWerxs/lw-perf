@@ -16,3 +16,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 tracy-client = { version = "0.18", optional = true }
+
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

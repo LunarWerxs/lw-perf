@@ -1,6 +1,6 @@
 //! Lighthouse scoring, budget evaluation, regression detection, and JSON report builder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -135,8 +135,16 @@ pub fn latest_session_rows(rows: &[PerfSpan], role: &str) -> (Option<String>, Ve
     let Some((sid, _)) = best else {
         return (None, Vec::new());
     };
-    let mut out: Vec<PerfSpan> = rows.iter().filter(|r| r.session_id == sid).cloned().collect();
-    out.sort_by(|a, b| a.t_ms.partial_cmp(&b.t_ms).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<PerfSpan> = rows
+        .iter()
+        .filter(|r| r.session_id == sid)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        a.t_ms
+            .partial_cmp(&b.t_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     (Some(sid), out)
 }
 
@@ -285,7 +293,11 @@ pub fn build_lighthouse_report(
             r.dur_ms > bottleneck_threshold_ms && !ignore_bottlenecks.contains(&r.span.as_str())
         })
         .collect();
-    bottlenecks.sort_by(|a, b| b.dur_ms.partial_cmp(&a.dur_ms).unwrap_or(std::cmp::Ordering::Equal));
+    bottlenecks.sort_by(|a, b| {
+        b.dur_ms
+            .partial_cmp(&a.dur_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let mut regressions = detect_regressions(all_rows, primary_role);
     if let Some(sec) = secondary_role {
@@ -302,25 +314,69 @@ pub fn build_lighthouse_report(
         entry.3 = entry.3.max(r.rss_mb);
         entry.4 += 1;
     }
-    let mut history: Vec<Value> = by_sid
+    const MAX_HISTORY: usize = 15;
+    struct HistoryEntry {
+        ts: i64,
+        sid: String,
+        role: String,
+        max_ms: f64,
+        peak_rss: f64,
+        count: usize,
+    }
+    impl PartialEq for HistoryEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.ts == other.ts && self.sid == other.sid
+        }
+    }
+    impl Eq for HistoryEntry {}
+    impl Ord for HistoryEntry {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Max-heap keeps the *worst* entry on top: oldest `ts`, then largest `sid`.
+            other
+                .ts
+                .cmp(&self.ts)
+                .then_with(|| self.sid.cmp(&other.sid))
+        }
+    }
+    impl PartialOrd for HistoryEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut top_history: BinaryHeap<HistoryEntry> = BinaryHeap::with_capacity(MAX_HISTORY + 1);
+    for (sid, (r, ts, max_ms, peak_rss, count)) in by_sid {
+        let entry = HistoryEntry {
+            ts,
+            sid,
+            role: r,
+            max_ms,
+            peak_rss,
+            count,
+        };
+        if top_history.len() < MAX_HISTORY {
+            top_history.push(entry);
+        } else if let Some(worst) = top_history.peek() {
+            if entry.cmp(worst) == std::cmp::Ordering::Less {
+                top_history.pop();
+                top_history.push(entry);
+            }
+        }
+    }
+    let history: Vec<Value> = top_history
+        .into_sorted_vec()
         .into_iter()
-        .map(|(sid, (r, ts, max_ms, peak_rss, count))| {
+        .map(|h| {
             json!({
-                "session_id": sid,
-                "role": r,
-                "ts": ts,
-                "total_ms": round2(max_ms),
-                "peak_rss_mb": round2(peak_rss),
-                "spans": count,
+                "session_id": h.sid,
+                "role": h.role,
+                "ts": h.ts,
+                "total_ms": round2(h.max_ms),
+                "peak_rss_mb": round2(h.peak_rss),
+                "spans": h.count,
             })
         })
         .collect();
-    history.sort_by(|a, b| {
-        b.get("ts")
-            .and_then(Value::as_i64)
-            .cmp(&a.get("ts").and_then(Value::as_i64))
-    });
-    history.truncate(15);
 
     let mut live_map = Map::new();
     live_map.insert("role".into(), json!(current_role()));

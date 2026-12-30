@@ -1,14 +1,15 @@
 //! Lightweight span recorder, RAII guard, optional Tracy hook, and loopback flush helper.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::os::{round2, sample_os_metrics};
+use crate::perfetto::{write_json_f64, write_json_str};
 use crate::storage::PerfStorage;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,7 +46,30 @@ fn unix_now_ms() -> u128 {
 
 fn current_tid() -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+    struct FxMixHasher(u64);
+    impl FxMixHasher {
+        #[inline]
+        fn mix(&mut self, word: u64) {
+            const K: u64 = 0xf135_7aea_2e62_a9c5;
+            self.0 = (self.0.wrapping_add(word)).wrapping_mul(K);
+        }
+    }
+    impl Hasher for FxMixHasher {
+        fn finish(&self) -> u64 {
+            self.0.rotate_left(26)
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.mix(u64::from(b));
+            }
+        }
+        fn write_u64(&mut self, i: u64) {
+            self.mix(i);
+        }
+    }
+
+    let mut hasher = FxMixHasher(0);
     std::thread::current().id().hash(&mut hasher);
     (hasher.finish() & 0x7FFF_FFFF).max(1)
 }
@@ -277,28 +301,48 @@ pub fn flush_to_storage(store: &dyn PerfStorage) -> Result<usize, String> {
     Ok(n)
 }
 
+pub(crate) fn format_flush_payload(sid: &str, role: &str, rows: &[PerfSpan]) -> String {
+    let mut out = String::with_capacity(64 + rows.len() * 192);
+    out.push_str(r#"{"role":"#);
+    write_json_str(&mut out, role);
+    out.push_str(r#","session_id":"#);
+    write_json_str(&mut out, sid);
+    out.push_str(r#","spans":["#);
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"cpu_ms":"#);
+        write_json_f64(&mut out, r.cpu_ms);
+        out.push_str(r#","cycles":"#);
+        let _ = write!(out, "{}", r.cycles);
+        out.push_str(r#","detail":"#);
+        write_json_str(&mut out, &r.detail);
+        out.push_str(r#","dur_ms":"#);
+        write_json_f64(&mut out, r.dur_ms);
+        out.push_str(r#","rss_delta_mb":"#);
+        write_json_f64(&mut out, r.rss_delta_mb);
+        out.push_str(r#","rss_mb":"#);
+        write_json_f64(&mut out, r.rss_mb);
+        out.push_str(r#","span":"#);
+        write_json_str(&mut out, &r.span);
+        out.push_str(r#","t_ms":"#);
+        write_json_f64(&mut out, r.t_ms);
+        out.push_str(r#","tid":"#);
+        let _ = write!(out, "{}", r.tid);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn flush_to_api_async(port: u16, path: &'static str) {
     let rows = take_unflushed_spans();
     if rows.is_empty() {
         return;
     }
-    let payload = json!({
-        "session_id": session_id(),
-        "role": role(),
-        "spans": rows.into_iter().map(|r| json!({
-            "span": r.span,
-            "t_ms": r.t_ms,
-            "dur_ms": r.dur_ms,
-            "rss_mb": r.rss_mb,
-            "rss_delta_mb": r.rss_delta_mb,
-            "cpu_ms": r.cpu_ms,
-            "cycles": r.cycles,
-            "tid": r.tid,
-            "detail": r.detail,
-        })).collect::<Vec<_>>(),
-    })
-    .to_string();
+    let payload = format_flush_payload(&session_id(), role(), &rows);
 
     let _ = std::thread::Builder::new()
         .name("lw-perf-flush".into())
@@ -306,12 +350,13 @@ pub fn flush_to_api_async(port: u16, path: &'static str) {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let req = format!(
-                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
+                let header = format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
                 );
-                let _ = stream.write_all(req.as_bytes());
+                if stream.write_all(header.as_bytes()).is_ok() {
+                    let _ = stream.write_all(payload.as_bytes());
+                }
             }
         });
 }
