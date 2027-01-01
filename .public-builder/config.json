@@ -1,0 +1,17 @@
+{
+  "alias": "LWPERF",
+  "os": "ubuntu-24.04,windows-2025",
+  "gate": [
+    [
+      "bash",
+      "-n",
+      ".public-builder/linux.sh"
+    ],
+    [
+      "bash",
+      "-n",
+      ".public-builder/windows.sh"
+    ]
+  ],
+  "gate_note": "Syntax check of the recipe scripts"
+}
