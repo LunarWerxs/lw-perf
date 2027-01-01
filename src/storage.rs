@@ -70,7 +70,10 @@ impl PerfStorage for SqlitePerfStore {
         if rows.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         {
             let mut stmt = tx
                 .prepare(
